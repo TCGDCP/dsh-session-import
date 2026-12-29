@@ -30,4 +30,4 @@
 
 ## 安装
 
-在 DSH 的 **Plugins → Add plugin** 中选择本目录（`dsh-session-import`）安装，然后在 Plugins 中确认已启用。安装后可从上述任入口打开导入对话框。
+在 DSH 的 **Plugins → Add plugin** 中选择本目录（`dsh-session-import`）或github安装，然后在 Plugins 中确认已启用。安装后可从上述任入口打开导入对话框。
