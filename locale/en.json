@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Import sessions",
+    "description": "Import DSH session logs from a local folder into an existing or new workspace."
+  }
+}
