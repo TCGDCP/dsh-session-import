@@ -1,9 +1,10 @@
 # dsh-session-import — import existing DSH session logs into a workspace.
 # Host half registers /api/dsh-session-import/* bridge routes for browsing
-# folders, scanning session logs, listing workspaces, creating a folder, and
-# importing selected logs as new sessions.
+# folders and exported session-log ZIPs, scanning logs, listing workspaces,
+# creating a folder, importing selected logs as new sessions, and restoring
+# referenced image/file attachments from exported ZIPs when available.
 # Client half adds a Data row in Settings, a button in the sidebar foot, and a
-# shell overlay hosting the four-step import dialog.
+# shell overlay hosting the four-step import dialog with folder and ZIP sources.
 - insert:
     - id: dsh-session-import
       name: dsh-session-import

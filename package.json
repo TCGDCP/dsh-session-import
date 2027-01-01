@@ -2,7 +2,7 @@
   "name": "dsh-session-import",
   "version": "1.0.0",
   "private": true,
-  "description": "Import DeepSeek Harness (DSH) session logs from a local folder into an existing or new workspace.",
+  "description": "Import DeepSeek Harness (DSH) session logs from a local folder or an exported session-log ZIP (with attachment restoration) into an existing or new workspace.",
   "type": "module",
   "main": "index.js",
   "exports": {

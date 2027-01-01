@@ -2,19 +2,20 @@
  * dsh-session-import — Host half.
  *
  * Registers owner-only bridge routes under `/api/dsh-session-import/*` for
- * browsing local folders, scanning DSH session logs, listing workspaces, making
- * a folder, and importing selected logs as new session copies.
+ * browsing local folders, scanning DSH session logs in folders or exported
+ * session-log ZIPs, listing workspaces, making a folder, and importing selected
+ * logs as new session copies.
  *
  * Only Node built-ins and DSH services injected through the plugin context are
  * used; this package has no npm dependencies.
  *
  * @module dsh-session-import
  */
-import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { zstdDecompressSync } from 'node:zlib'
+import { inflateRawSync, zstdDecompressSync } from 'node:zlib'
 
 export const name = 'dsh-session-import'
 export const inject = ['connection', 'agents', 'sessionData', 'workspaceRegistry']
@@ -28,8 +29,22 @@ const MAX_SCAN_DIRS = 4000
 const MAX_SCAN_SESSIONS = 500
 const MAX_IMPORT_FILES = 500
 const MAX_BROWSE_DIRS = 2000
+const MAX_BROWSE_FILES = 500
 const MAX_TITLE_CHARS = 100
+const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+const MAX_ARCHIVE_ENTRIES = 10000
+const MAX_ARCHIVE_ENTRY_BYTES = 256 * 1024 * 1024
+const MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024
+const MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES = 64 * 1024 * 1024
+const MAX_ATTACHMENT_WARNINGS = 200
 const LOG_FILE_PATTERN = /^session(?:\.v(\d+))?\.jsonl(?:\.zstd)?$/i
+const SUBAGENT_LOG_PATH_PATTERN = /^subagents\/([^/]+)\/(session(?:\.v(\d+))?\.jsonl(?:\.zstd)?)$/i
+const IMAGE_MEDIA_EXTENSIONS = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
 const EVENT_ENVELOPE_KEYS = new Set(['type', 'seq', 'time', 'data', 'ignorable', 'sourceEventSeqs', 'surfaceOp'])
 
 /** Directories that never hold DSH session logs and can be very large. */
@@ -353,7 +368,18 @@ async function readSessionLog(filePath, options = {}) {
     throw new ApiError('FILE_TOO_LARGE', `${filePath}: decompressed size exceeds 256 MiB`)
   }
 
-  const text = bytes.toString('utf8').replace(/^\uFEFF/, '')
+  return parseSessionLogBytes(bytes, filePath, fileStat.size)
+}
+
+/**
+ * Parse and validate one decoded JSONL session log independent of where its
+ * bytes came from (a local file or a ZIP entry).
+ * @param {Buffer | Uint8Array} bytes decoded JSONL bytes
+ * @param {string} filePath display/diagnostic path or archive entry path
+ * @param {number} sizeBytes logical uncompressed size reported in summaries
+ */
+function parseSessionLogBytes(bytes, filePath, sizeBytes) {
+  const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8').replace(/^\uFEFF/, '')
   const lines = text.split(/\r?\n/)
   const records = []
   for (let index = 0; index < lines.length; index += 1) {
@@ -372,9 +398,33 @@ async function readSessionLog(filePath, options = {}) {
   const events = records.slice(1)
   for (let index = 0; index < events.length; index += 1) validateEvent(events[index], index, filePath)
 
-  const log = { filePath, header, events, sizeBytes: fileStat.size }
+  const log = { filePath, header, events, sizeBytes }
   log.summary = summarizeLog(log)
   log.inheritedEventCount = validateInheritedCut(header, events, filePath)
+  return log
+}
+
+/**
+ * Decode one archive entry holding a session log. Export ZIP entries are
+ * canonical JSONL; a `.zstd` entry is decompressed with the same limit as a
+ * local compressed log.
+ */
+function parseArchiveSessionEntry(entryName, bytes, options = {}) {
+  let decoded = bytes
+  if (/\.zstd$/i.test(entryName)) {
+    try {
+      decoded = zstdDecompressSync(bytes, { maxOutputLength: MAX_DECOMPRESSED_BYTES })
+    } catch (error) {
+      const errorCode = error && typeof error === 'object' ? error.code : undefined
+      const message = describeError(error)
+      if (errorCode === 'ERR_BUFFER_TOO_LARGE' || /too large|maxOutputLength|larger than/i.test(message)) {
+        throw new ApiError('ARCHIVE_TOO_LARGE', `${entryName}: decompressed size exceeds 256 MiB`)
+      }
+      throw new ApiError('INVALID_SESSION_LOG', `${entryName}: zstd decompression failed: ${message}`)
+    }
+  }
+  const log = parseSessionLogBytes(decoded, entryName, options.sizeBytes ?? bytes.byteLength)
+  log.entryName = entryName
   return log
 }
 
@@ -530,6 +580,785 @@ async function scanSessions(inputPath) {
 }
 
 // ---------------------------------------------------------------------------
+// ZIP archive reading (DSH "Download session log" exports)
+// ---------------------------------------------------------------------------
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let index = 0; index < 256; index += 1) {
+    let value = index
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1)
+    }
+    table[index] = value >>> 0
+  }
+  return table
+})()
+
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (let index = 0; index < bytes.length; index += 1) {
+    crc = CRC32_TABLE[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function archivePath(root, entryName) {
+  return `${root}!/${entryName}`
+}
+
+function readUInt64LE(buffer, offset, targetPath, label) {
+  const value = buffer.readBigUInt64LE(offset)
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new ApiError('UNSUPPORTED_ARCHIVE', `${targetPath}: ${label} is too large`)
+  }
+  return Number(value)
+}
+
+async function readExactly(handle, length, position, targetPath) {
+  if (length === 0) return Buffer.alloc(0)
+  const buffer = Buffer.allocUnsafe(length)
+  let filled = 0
+  while (filled < length) {
+    let bytesRead
+    try {
+      ({ bytesRead } = await handle.read(buffer, filled, length - filled, position + filled))
+    } catch (error) {
+      throw mapFsError(error, targetPath, { denied: 'READ_FAILED', failed: 'READ_FAILED' })
+    }
+    if (bytesRead === 0) throw new ApiError('INVALID_ARCHIVE', `${targetPath}: unexpected end of file`)
+    filled += bytesRead
+  }
+  return buffer
+}
+
+function isUnsafeArchiveEntryName(name) {
+  if (typeof name !== 'string' || name.length === 0) return true
+  if (name.includes('\0') || name.includes('\\')) return true
+  if (name.startsWith('/') || /^[A-Za-z]:/.test(name)) return true
+  const trimmed = name.endsWith('/') ? name.slice(0, -1) : name
+  if (trimmed === '') return true
+  return trimmed.split('/').some(part => part === '' || part === '.' || part === '..')
+}
+
+function parseZip64Extra(extra, entry, targetPath) {
+  let offset = 0
+  while (offset < extra.length) {
+    if (offset + 4 > extra.length) throw new ApiError('INVALID_ARCHIVE', `${targetPath}: truncated extra field`)
+    const id = extra.readUInt16LE(offset)
+    const size = extra.readUInt16LE(offset + 2)
+    offset += 4
+    if (offset + size > extra.length) throw new ApiError('INVALID_ARCHIVE', `${targetPath}: truncated extra field`)
+    if (id === 0x0001) {
+      let cursor = offset
+      const end = offset + size
+      const take64 = (label) => {
+        if (cursor + 8 > end) throw new ApiError('INVALID_ARCHIVE', `${targetPath}: truncated ZIP64 extra field`)
+        const value = readUInt64LE(extra, cursor, targetPath, label)
+        cursor += 8
+        return value
+      }
+      if (entry.uncompressedSize === 0xffffffff) entry.uncompressedSize = take64('uncompressed size')
+      if (entry.compressedSize === 0xffffffff) entry.compressedSize = take64('compressed size')
+      if (entry.localHeaderOffset === 0xffffffff) entry.localHeaderOffset = take64('local header offset')
+    }
+    offset += size
+  }
+}
+
+function parseCentralDirectory(buffer, entryCount, targetPath) {
+  const entries = new Map()
+  const entryList = []
+  const unsafeEntries = []
+  let offset = 0
+  for (let index = 0; index < entryCount; index += 1) {
+    if (offset + 46 > buffer.length) throw new ApiError('INVALID_ARCHIVE', `${targetPath}: truncated central directory`)
+    if (buffer.readUInt32LE(offset) !== 0x02014b50) {
+      throw new ApiError('INVALID_ARCHIVE', `${targetPath}: invalid central directory entry ${index}`)
+    }
+    const flags = buffer.readUInt16LE(offset + 8)
+    const method = buffer.readUInt16LE(offset + 10)
+    const crc = buffer.readUInt32LE(offset + 16)
+    const compressedSize = buffer.readUInt32LE(offset + 20)
+    const uncompressedSize = buffer.readUInt32LE(offset + 24)
+    const nameLength = buffer.readUInt16LE(offset + 28)
+    const extraLength = buffer.readUInt16LE(offset + 30)
+    const commentLength = buffer.readUInt16LE(offset + 32)
+    const diskStart = buffer.readUInt16LE(offset + 34)
+    const localHeaderOffset = buffer.readUInt32LE(offset + 42)
+    const recordEnd = offset + 46 + nameLength + extraLength + commentLength
+    if (recordEnd > buffer.length) throw new ApiError('INVALID_ARCHIVE', `${targetPath}: truncated central directory entry ${index}`)
+    const nameBytes = buffer.subarray(offset + 46, offset + 46 + nameLength)
+    const name = nameBytes.toString('utf8')
+    const extra = buffer.subarray(offset + 46 + nameLength, offset + 46 + nameLength + extraLength)
+    const entry = { name, flags, method, crc32: crc, compressedSize, uncompressedSize, localHeaderOffset }
+    if (entry.compressedSize === 0xffffffff || entry.uncompressedSize === 0xffffffff
+      || entry.localHeaderOffset === 0xffffffff || diskStart === 0xffff) {
+      parseZip64Extra(extra, entry, targetPath)
+    }
+    if (diskStart !== 0 && diskStart !== 0xffff) {
+      throw new ApiError('UNSUPPORTED_ARCHIVE', `${targetPath}: multi-disk archives are not supported`)
+    }
+    if (!Number.isSafeInteger(entry.compressedSize) || !Number.isSafeInteger(entry.uncompressedSize)
+      || !Number.isSafeInteger(entry.localHeaderOffset)) {
+      throw new ApiError('UNSUPPORTED_ARCHIVE', `${targetPath}: entry sizes are out of range`)
+    }
+    if (isUnsafeArchiveEntryName(name)) {
+      unsafeEntries.push(name)
+      offset = recordEnd
+      continue
+    }
+    if (name.endsWith('/')) {
+      offset = recordEnd
+      continue
+    }
+    if (entries.has(name)) throw new ApiError('INVALID_ARCHIVE', `${targetPath}: duplicate entry "${name}"`)
+    entries.set(name, entry)
+    entryList.push(entry)
+    offset = recordEnd
+  }
+  return { entries, entryList, unsafeEntries }
+}
+
+async function parseZipArchive(handle, filePath, fileSize) {
+  if (fileSize < 22) throw new ApiError('INVALID_ARCHIVE', `${filePath}: file is too small to be a ZIP archive`)
+  const tailLength = Math.min(fileSize, 22 + 0xffff)
+  const tailStart = fileSize - tailLength
+  const tail = await readExactly(handle, tailLength, tailStart, filePath)
+  let eocdIndex = -1
+  for (let index = tail.length - 22; index >= 0; index -= 1) {
+    if (tail.readUInt32LE(index) === 0x06054b50) {
+      const commentLength = tail.readUInt16LE(index + 20)
+      if (index + 22 + commentLength === tail.length) {
+        eocdIndex = index
+        break
+      }
+    }
+  }
+  if (eocdIndex < 0) throw new ApiError('INVALID_ARCHIVE', `${filePath}: ZIP end record was not found`)
+  const diskNumber = tail.readUInt16LE(eocdIndex + 4)
+  const centralDisk = tail.readUInt16LE(eocdIndex + 6)
+  const entriesOnDisk = tail.readUInt16LE(eocdIndex + 8)
+  let totalEntries = tail.readUInt16LE(eocdIndex + 10)
+  let centralSize = tail.readUInt32LE(eocdIndex + 12)
+  let centralOffset = tail.readUInt32LE(eocdIndex + 16)
+  if (diskNumber !== 0 || centralDisk !== 0 || entriesOnDisk !== totalEntries) {
+    throw new ApiError('UNSUPPORTED_ARCHIVE', `${filePath}: multi-disk ZIP archives are not supported`)
+  }
+  const needsZip64 = totalEntries === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff
+  if (needsZip64) {
+    const locatorOffset = tailStart + eocdIndex - 20
+    if (locatorOffset < 0) throw new ApiError('INVALID_ARCHIVE', `${filePath}: missing ZIP64 locator`)
+    const locator = await readExactly(handle, 20, locatorOffset, filePath)
+    if (locator.readUInt32LE(0) !== 0x07064b50) throw new ApiError('INVALID_ARCHIVE', `${filePath}: missing ZIP64 locator`)
+    const zip64Disk = locator.readUInt32LE(4)
+    const zip64Offset = readUInt64LE(locator, 8, filePath, 'ZIP64 end record offset')
+    if (zip64Disk !== 0) throw new ApiError('UNSUPPORTED_ARCHIVE', `${filePath}: multi-disk ZIP archives are not supported`)
+    if (zip64Offset + 56 > fileSize) throw new ApiError('INVALID_ARCHIVE', `${filePath}: truncated ZIP64 end record`)
+    const zip64 = await readExactly(handle, 56, zip64Offset, filePath)
+    if (zip64.readUInt32LE(0) !== 0x06064b50) throw new ApiError('INVALID_ARCHIVE', `${filePath}: invalid ZIP64 end record`)
+    if (zip64.readUInt32LE(16) !== 0 || zip64.readUInt32LE(20) !== 0) {
+      throw new ApiError('UNSUPPORTED_ARCHIVE', `${filePath}: multi-disk ZIP archives are not supported`)
+    }
+    const zip64EntriesDisk = readUInt64LE(zip64, 24, filePath, 'entry count')
+    totalEntries = readUInt64LE(zip64, 32, filePath, 'entry count')
+    if (zip64EntriesDisk !== totalEntries) {
+      throw new ApiError('UNSUPPORTED_ARCHIVE', `${filePath}: multi-disk ZIP archives are not supported`)
+    }
+    centralSize = readUInt64LE(zip64, 40, filePath, 'central directory size')
+    centralOffset = readUInt64LE(zip64, 48, filePath, 'central directory offset')
+  }
+  if (totalEntries > MAX_ARCHIVE_ENTRIES) {
+    throw new ApiError('ARCHIVE_TOO_MANY_ENTRIES', `${filePath}: ${totalEntries} entries exceeds ${MAX_ARCHIVE_ENTRIES}`)
+  }
+  if (centralSize > MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES) {
+    throw new ApiError('ARCHIVE_TOO_LARGE', `${filePath}: central directory exceeds 64 MiB`)
+  }
+  if (centralOffset + centralSize > fileSize) {
+    throw new ApiError('INVALID_ARCHIVE', `${filePath}: central directory lies outside the file`)
+  }
+  const central = await readExactly(handle, centralSize, centralOffset, filePath)
+  const parsed = parseCentralDirectory(central, totalEntries, filePath)
+  return {
+    entries: parsed.entries,
+    entryList: parsed.entryList,
+    unsafeEntries: parsed.unsafeEntries,
+    totalEntries,
+  }
+}
+
+async function openZipArchive(filePath) {
+  let fileStat
+  try {
+    fileStat = await stat(filePath)
+  } catch (error) {
+    throw mapFsError(error, filePath, { missing: 'NOT_FOUND', denied: 'READ_FAILED', failed: 'READ_FAILED' })
+  }
+  if (!fileStat.isFile()) throw new ApiError('NOT_FILE', filePath)
+  if (fileStat.size > MAX_ARCHIVE_BYTES) {
+    throw new ApiError('ARCHIVE_TOO_LARGE', `${filePath}: ${fileStat.size} bytes exceeds 512 MiB`)
+  }
+  let handle
+  try {
+    handle = await open(filePath, 'r')
+  } catch (error) {
+    throw mapFsError(error, filePath, { missing: 'NOT_FOUND', denied: 'READ_FAILED', failed: 'READ_FAILED' })
+  }
+  let parsed
+  try {
+    parsed = await parseZipArchive(handle, filePath, fileStat.size)
+  } catch (error) {
+    await handle.close().catch(() => {})
+    throw error
+  }
+  const fileSize = fileStat.size
+  let totalReadBytes = 0
+  // The same archive handle is used for preflight and import, so each entry
+  // must only count once toward the total-decompressed-bytes budget.
+  const countedEntries = new Set()
+  const entries = parsed.entries
+  return {
+    path: filePath,
+    sizeBytes: fileSize,
+    entries,
+    entryList: parsed.entryList,
+    unsafeEntries: parsed.unsafeEntries,
+    totalEntries: parsed.totalEntries,
+    async readEntry(entry, options = {}) {
+      const limit = options.maxBytes ?? MAX_ARCHIVE_ENTRY_BYTES
+      const target = archivePath(filePath, entry.name)
+      if (entry.flags & 0x0001 || entry.flags & 0x0040 || entry.flags & 0x2000) {
+        throw new ApiError('UNSUPPORTED_ARCHIVE', `${target}: encrypted ZIP entries are not supported`)
+      }
+      if (entry.method !== 0 && entry.method !== 8) {
+        throw new ApiError('UNSUPPORTED_ARCHIVE', `${target}: unsupported compression method ${entry.method}`)
+      }
+      if (entry.uncompressedSize > limit) {
+        throw new ApiError('ARCHIVE_TOO_LARGE', `${target}: uncompressed size ${entry.uncompressedSize} exceeds ${limit} bytes`)
+      }
+      if (entry.compressedSize > MAX_ARCHIVE_ENTRY_BYTES) {
+        throw new ApiError('ARCHIVE_TOO_LARGE', `${target}: compressed size exceeds ${MAX_ARCHIVE_ENTRY_BYTES} bytes`)
+      }
+      const alreadyCounted = countedEntries.has(entry.name)
+      if (!alreadyCounted && totalReadBytes + entry.uncompressedSize > MAX_ARCHIVE_TOTAL_BYTES) {
+        throw new ApiError('ARCHIVE_TOO_LARGE', `${target}: total decompressed archive data exceeds 1 GiB`)
+      }
+      if (entry.localHeaderOffset + 30 > fileSize) {
+        throw new ApiError('INVALID_ARCHIVE', `${target}: local header lies outside the file`)
+      }
+      const local = await readExactly(handle, 30, entry.localHeaderOffset, target)
+      if (local.readUInt32LE(0) !== 0x04034b50) {
+        throw new ApiError('INVALID_ARCHIVE', `${target}: invalid local header`)
+      }
+      const localNameLength = local.readUInt16LE(26)
+      const localExtraLength = local.readUInt16LE(28)
+      const dataOffset = entry.localHeaderOffset + 30 + localNameLength + localExtraLength
+      if (dataOffset + entry.compressedSize > fileSize) {
+        throw new ApiError('INVALID_ARCHIVE', `${target}: entry data lies outside the file`)
+      }
+      const compressed = await readExactly(handle, entry.compressedSize, dataOffset, target)
+      let data
+      if (entry.method === 0) {
+        if (entry.compressedSize !== entry.uncompressedSize) {
+          throw new ApiError('ARCHIVE_ENTRY_CORRUPT', `${target}: stored entry size mismatch`)
+        }
+        data = compressed
+      } else {
+        if (entry.compressedSize === 0 && entry.uncompressedSize > 0) {
+          throw new ApiError('ARCHIVE_ENTRY_CORRUPT', `${target}: compressed entry is empty`)
+        }
+        const maxOutputLength = Math.max(1, Math.min(limit, entry.uncompressedSize))
+        try {
+          data = inflateRawSync(compressed, { maxOutputLength })
+        } catch (error) {
+          const errorCode = error && typeof error === 'object' ? error.code : undefined
+          const message = describeError(error)
+          if (errorCode === 'ERR_BUFFER_TOO_LARGE' || /too large|maxOutputLength|larger than/i.test(message)) {
+            throw new ApiError('ARCHIVE_ENTRY_CORRUPT', `${target}: decompressed size exceeds declared entry size`)
+          }
+          throw new ApiError('ARCHIVE_ENTRY_CORRUPT', `${target}: DEFLATE decompression failed: ${message}`)
+        }
+        if (data.byteLength !== entry.uncompressedSize) {
+          throw new ApiError('ARCHIVE_ENTRY_CORRUPT', `${target}: decompressed size does not match the central directory`)
+        }
+      }
+      if (crc32(data) !== entry.crc32) {
+        throw new ApiError('ARCHIVE_ENTRY_CORRUPT', `${target}: CRC32 checksum mismatch`)
+      }
+      if (!alreadyCounted) {
+        countedEntries.add(entry.name)
+        totalReadBytes += data.byteLength
+      }
+      return data
+    },
+    async close() {
+      await handle.close().catch(() => {})
+    },
+  }
+}
+
+function classifyLogEntryName(name) {
+  if (LOG_FILE_PATTERN.test(name)) return { isSubagent: false }
+  if (SUBAGENT_LOG_PATH_PATTERN.test(name)) return { isSubagent: true }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Attachment references carried by exported session logs
+// ---------------------------------------------------------------------------
+
+function collectAttachmentRefs(content, images, files) {
+  if (!Array.isArray(content)) return
+  for (const value of content) {
+    if (!isRecord(value)) continue
+    if (value.type === 'image' && isRecord(value.attachment)) {
+      const ref = value.attachment
+      if (typeof ref.attachmentId === 'string' && ref.attachmentId.length > 0) {
+        images.set(ref.attachmentId, ref)
+      }
+    }
+    if (value.type === 'file' && isRecord(value.attachment)) {
+      const ref = value.attachment
+      if (typeof ref.attachmentId === 'string' && ref.attachmentId.length > 0 && typeof ref.name === 'string') {
+        files.set(`${ref.attachmentId}\u0000${ref.name}`, ref)
+      }
+    }
+  }
+}
+
+function collectEventAttachmentRefs(event, images, files) {
+  if (!isRecord(event) || !isRecord(event.data)) return
+  const data = event.data
+  const messageContent = isRecord(data.message) ? data.message.content : undefined
+  switch (event.type) {
+    case 'user/message':
+    case 'tool/ptc-dispatch':
+      collectAttachmentRefs(data.content, images, files)
+      return
+    case 'system/message':
+    case 'developer/message':
+    case 'tool/result':
+    case 'team/message/queued':
+      collectAttachmentRefs(messageContent, images, files)
+      return
+    case 'agent/inbox/spliced': {
+      if (!Array.isArray(data.inserted)) return
+      for (const message of data.inserted) {
+        if (isRecord(message)) collectAttachmentRefs(message.content, images, files)
+      }
+      return
+    }
+    case 'compaction/summary':
+      collectAttachmentRefs(data.summary, images, files)
+      collectAttachmentRefs(data.rawOutput, images, files)
+      return
+    case 'assistant/message':
+      collectAttachmentRefs(messageContent, images, files)
+      break
+    case 'assistant/attempt':
+      break
+    default:
+      return
+  }
+  if (Array.isArray(data.stream)) {
+    for (const record of data.stream) {
+      if (isRecord(record) && record.type === 'chunk' && isRecord(record.chunk) && record.chunk.type === 'block-end') {
+        collectAttachmentRefs([record.chunk.block], images, files)
+      }
+    }
+  }
+}
+
+function attachmentRefsForLog(log) {
+  const images = new Map()
+  const files = new Map()
+  for (const event of log.events) collectEventAttachmentRefs(event, images, files)
+  return { images, files }
+}
+
+function mergeAttachmentRefs(target, source) {
+  for (const [id, ref] of source.images) target.images.set(id, ref)
+  for (const [key, ref] of source.files) target.files.set(key, ref)
+}
+
+function imageAttachmentEntryPath(ref) {
+  if (!isRecord(ref) || typeof ref.attachmentId !== 'string') return null
+  const extension = IMAGE_MEDIA_EXTENSIONS[ref.mediaType]
+  if (extension === undefined) return null
+  return `media/${ref.attachmentId}.${extension}`
+}
+
+function fileAttachmentEntryPath(ref) {
+  if (!isRecord(ref) || typeof ref.attachmentId !== 'string' || typeof ref.name !== 'string') return null
+  const digest = ref.attachmentId.replace(/^sha256:/u, '')
+  const name = ref.name.replace(/[\\/\u0000-\u001f\u007f]/gu, '_')
+  const safeName = name === '.' || name === '..' || name === '' ? 'file' : name
+  return `files/${digest.slice(0, 2)}/${digest}/${safeName}`
+}
+
+function summarizeArchiveAttachments(archive, refs) {
+  let missing = 0
+  for (const ref of refs.images.values()) {
+    const entryPath = imageAttachmentEntryPath(ref)
+    if (!entryPath || !archive.entries.has(entryPath)) missing += 1
+  }
+  for (const ref of refs.files.values()) {
+    const entryPath = fileAttachmentEntryPath(ref)
+    if (!entryPath || !archive.entries.has(entryPath)) missing += 1
+  }
+  return { images: refs.images.size, files: refs.files.size, missing }
+}
+
+function attachmentServiceOf(ctx) {
+  try {
+    if (typeof ctx.get === 'function') return ctx.get('attachments')
+    return ctx.attachments
+  } catch {
+    return undefined
+  }
+}
+
+const SHA256_ATTACHMENT_ID_PATTERN = /^sha256:[0-9a-f]{64}$/
+
+async function restoreArchiveAttachments(ctx, archive, refs) {
+  const total = refs.images.size + refs.files.size
+  const summary = {
+    imagesRestored: 0,
+    filesRestored: 0,
+    missing: 0,
+    failed: 0,
+    total,
+    unavailable: false,
+    warningsTruncated: 0,
+  }
+  const warnings = []
+  if (total === 0) return { summary, warnings }
+  let omitted = 0
+  const warn = (warning) => {
+    if (warnings.length < MAX_ATTACHMENT_WARNINGS) warnings.push(warning)
+    else omitted += 1
+  }
+  const attachments = attachmentServiceOf(ctx)
+  if (!attachments || typeof attachments.saveImage !== 'function' || typeof attachments.saveFile !== 'function') {
+    summary.unavailable = true
+    warn({ code: 'ATTACHMENTS_UNAVAILABLE', path: null, detail: String(total) })
+    return { summary, warnings }
+  }
+  for (const ref of refs.images.values()) {
+    const entryPath = imageAttachmentEntryPath(ref)
+    if (!entryPath) {
+      summary.failed += 1
+      warn({ code: 'ATTACHMENT_CORRUPT', path: String(ref.attachmentId ?? ''), detail: 'invalid image attachment reference' })
+      continue
+    }
+    const entry = archive.entries.get(entryPath)
+    if (!entry) {
+      summary.missing += 1
+      warn({ code: 'ATTACHMENT_MISSING', path: entryPath, detail: String(ref.attachmentId) })
+      continue
+    }
+    try {
+      if (!SHA256_ATTACHMENT_ID_PATTERN.test(String(ref.attachmentId))) {
+        throw new ApiError('ATTACHMENT_CORRUPT', `${entryPath}: invalid attachment id`)
+      }
+      const bytes = await archive.readEntry(entry, { maxBytes: MAX_ARCHIVE_ENTRY_BYTES })
+      if (sha256Hex(bytes) !== ref.attachmentId.slice(7)) {
+        throw new ApiError('ATTACHMENT_CORRUPT', `${entryPath}: digest does not match the attachment id`)
+      }
+      if (Number.isSafeInteger(ref.bytes) && bytes.byteLength !== ref.bytes) {
+        throw new ApiError('ATTACHMENT_CORRUPT', `${entryPath}: byte length does not match the attachment reference`)
+      }
+      const input = { data: bytes, mediaType: ref.mediaType }
+      if (typeof ref.name === 'string' && ref.name.length > 0) input.name = ref.name
+      const saved = await attachments.saveImage(input)
+      const savedId = saved && typeof saved.attachmentId === 'string' ? saved.attachmentId : ''
+      if (savedId !== ref.attachmentId) {
+        summary.failed += 1
+        warn({
+          code: 'ATTACHMENT_ID_MISMATCH',
+          path: entryPath,
+          detail: `expected ${ref.attachmentId}, stored ${savedId || '(missing id)'}`,
+        })
+        continue
+      }
+      summary.imagesRestored += 1
+    } catch (error) {
+      summary.failed += 1
+      const info = error instanceof ApiError ? errorInfo(error) : { code: 'ATTACHMENT_RESTORE_FAILED', detail: describeError(error) }
+      warn({
+        code: info.code === 'ATTACHMENT_CORRUPT' ? 'ATTACHMENT_CORRUPT' : 'ATTACHMENT_RESTORE_FAILED',
+        path: entryPath,
+        detail: info.detail || info.message || '',
+      })
+    }
+  }
+  for (const ref of refs.files.values()) {
+    const entryPath = fileAttachmentEntryPath(ref)
+    if (!entryPath) {
+      summary.failed += 1
+      warn({ code: 'ATTACHMENT_CORRUPT', path: String(ref.attachmentId ?? ''), detail: 'invalid file attachment reference' })
+      continue
+    }
+    const entry = archive.entries.get(entryPath)
+    if (!entry) {
+      summary.missing += 1
+      warn({ code: 'ATTACHMENT_MISSING', path: entryPath, detail: `${String(ref.attachmentId)} (${String(ref.name)})` })
+      continue
+    }
+    try {
+      if (!SHA256_ATTACHMENT_ID_PATTERN.test(String(ref.attachmentId))) {
+        throw new ApiError('ATTACHMENT_CORRUPT', `${entryPath}: invalid attachment id`)
+      }
+      const bytes = await archive.readEntry(entry, { maxBytes: MAX_ARCHIVE_ENTRY_BYTES })
+      if (sha256Hex(bytes) !== ref.attachmentId.slice(7)) {
+        throw new ApiError('ATTACHMENT_CORRUPT', `${entryPath}: digest does not match the attachment id`)
+      }
+      if (Number.isSafeInteger(ref.bytes) && bytes.byteLength !== ref.bytes) {
+        throw new ApiError('ATTACHMENT_CORRUPT', `${entryPath}: byte length does not match the attachment reference`)
+      }
+      const saved = await attachments.saveFile({ data: bytes, name: ref.name })
+      const savedId = saved && typeof saved.attachmentId === 'string' ? saved.attachmentId : ''
+      if (savedId !== ref.attachmentId) {
+        summary.failed += 1
+        warn({
+          code: 'ATTACHMENT_ID_MISMATCH',
+          path: entryPath,
+          detail: `expected ${ref.attachmentId}, stored ${savedId || '(missing id)'}`,
+        })
+        continue
+      }
+      if (saved && typeof saved.name === 'string' && saved.name !== ref.name) {
+        summary.failed += 1
+        warn({
+          code: 'ATTACHMENT_ID_MISMATCH',
+          path: entryPath,
+          detail: `expected file name ${ref.name}, stored ${saved.name}`,
+        })
+        continue
+      }
+      summary.filesRestored += 1
+    } catch (error) {
+      summary.failed += 1
+      const info = error instanceof ApiError ? errorInfo(error) : { code: 'ATTACHMENT_RESTORE_FAILED', detail: describeError(error) }
+      warn({
+        code: info.code === 'ATTACHMENT_CORRUPT' ? 'ATTACHMENT_CORRUPT' : 'ATTACHMENT_RESTORE_FAILED',
+        path: entryPath,
+        detail: info.detail || info.message || '',
+      })
+    }
+  }
+  summary.warningsTruncated = omitted
+  return { summary, warnings }
+}
+
+async function scanArchive(inputPath) {
+  const root = resolveUserPath(inputPath)
+  const archive = await openZipArchive(root)
+  try {
+    const issues = []
+    for (const name of archive.unsafeEntries.slice(0, 200)) {
+      issues.push({ path: name, title: null, code: 'ARCHIVE_UNSAFE_ENTRY', detail: '' })
+    }
+    if (archive.unsafeEntries.length > 200) {
+      issues.push({
+        path: root,
+        title: null,
+        code: 'ARCHIVE_UNSAFE_ENTRY',
+        detail: `${archive.unsafeEntries.length} unsafe entries were skipped`,
+      })
+    }
+    const logEntries = archive.entryList.filter(entry => classifyLogEntryName(entry.name) !== null)
+    const truncated = logEntries.length > MAX_SCAN_SESSIONS
+    const sessions = []
+    for (const entry of logEntries.slice(0, MAX_SCAN_SESSIONS)) {
+      const classification = classifyLogEntryName(entry.name)
+      try {
+        const bytes = await archive.readEntry(entry, { maxBytes: MAX_FILE_BYTES })
+        const log = parseArchiveSessionEntry(entry.name, bytes, { sizeBytes: entry.uncompressedSize })
+        const refs = attachmentRefsForLog(log)
+        const attachments = summarizeArchiveAttachments(archive, refs)
+        sessions.push({
+          ...log.summary,
+          isSubagent: classification.isSubagent,
+          attachments,
+          entryPath: entry.name,
+        })
+      } catch (error) {
+        const info = errorInfo(error)
+        issues.push({ path: entry.name, title: null, code: info.code, detail: info.detail })
+      }
+    }
+    sessions.sort((a, b) => b.updatedAt - a.updatedAt || a.filePath.localeCompare(b.filePath))
+    if (truncated) {
+      issues.push({
+        path: root,
+        title: null,
+        code: 'SCAN_TRUNCATED_SESSIONS',
+        detail: String(MAX_SCAN_SESSIONS),
+      })
+    }
+    return {
+      path: root,
+      kind: 'archive',
+      sessions,
+      issues,
+      truncated,
+      archive: {
+        sizeBytes: archive.sizeBytes,
+        entryCount: archive.totalEntries,
+        directory: dirname(root),
+        hasMissingManifest: archive.entries.has('attachments-missing.txt'),
+      },
+    }
+  } finally {
+    await archive.close()
+  }
+}
+
+async function importArchive(ctx, body) {
+  if (typeof body.zipPath !== 'string' || body.zipPath.trim() === '') {
+    throw new ApiError('INVALID_PATH', 'zipPath is required')
+  }
+  if (!Array.isArray(body.files)) throw new ApiError('BAD_REQUEST', 'files must be an array')
+  const rawFiles = body.files
+  if (rawFiles.length === 0) throw new ApiError('NO_FILES', 'no files were selected')
+  if (rawFiles.length > MAX_IMPORT_FILES) {
+    throw new ApiError('TOO_MANY_FILES', `${rawFiles.length} files selected; the limit is ${MAX_IMPORT_FILES}`)
+  }
+  const files = []
+  const seen = new Set()
+  for (const value of rawFiles) {
+    if (typeof value !== 'string' || value.trim() === '' || value.includes('\0')) {
+      throw new ApiError('BAD_REQUEST', 'every selected file must be a non-empty path string')
+    }
+    if (!seen.has(value)) {
+      seen.add(value)
+      files.push(value)
+    }
+  }
+  const mode = body.mode
+  if (mode !== 'existing' && mode !== 'new') throw new ApiError('BAD_REQUEST', "mode must be 'existing' or 'new'")
+
+  const root = resolveUserPath(body.zipPath)
+  const archive = await openZipArchive(root)
+  try {
+    const prepared = []
+    const failures = []
+    const refs = { images: new Map(), files: new Map() }
+    for (const entryName of files) {
+      try {
+        const classification = classifyLogEntryName(entryName)
+        if (!classification) throw new ApiError('NOT_SESSION_LOG', entryName)
+        const entry = archive.entries.get(entryName)
+        if (!entry) throw new ApiError('SESSION_NOT_FOUND', entryName)
+        const bytes = await archive.readEntry(entry, { maxBytes: MAX_FILE_BYTES })
+        const log = parseArchiveSessionEntry(entryName, bytes, { sizeBytes: entry.uncompressedSize })
+        mergeAttachmentRefs(refs, attachmentRefsForLog(log))
+        prepared.push({
+          sourcePath: entryName,
+          title: log.summary.title,
+          summary: log.summary,
+        })
+      } catch (error) {
+        const info = errorInfo(error)
+        failures.push({
+          path: entryName,
+          title: null,
+          code: info.code,
+          detail: info.detail,
+        })
+      }
+    }
+    if (prepared.length === 0) {
+      throw new ApiError('IMPORT_FAILED', 'no selected log passed validation', { failures })
+    }
+
+    const target = mode === 'existing'
+      ? await resolveExistingWorkspace(ctx, body.workspaceId)
+      : await resolveNewWorkspace(ctx, body.path, body.title)
+
+    const workspace = target.workspace
+    const targetDir = target.directory
+    const restored = await restoreArchiveAttachments(ctx, archive, refs)
+    const imported = []
+
+    for (const item of prepared) {
+      let sourceLog
+      let id
+      try {
+        const entry = archive.entries.get(item.sourcePath)
+        if (!entry) throw new ApiError('SESSION_NOT_FOUND', item.sourcePath)
+        const bytes = await archive.readEntry(entry, { maxBytes: MAX_FILE_BYTES })
+        sourceLog = parseArchiveSessionEntry(item.sourcePath, bytes, { sizeBytes: entry.uncompressedSize })
+        const inheritedEventCount = sourceLog.inheritedEventCount
+        const header = buildCopyHeader(sourceLog.header, targetDir)
+        id = header.id
+        const options = { seed: sourceLog.events }
+        if (header.isSeeded) options.inheritedEventCount = inheritedEventCount
+        const data = await ctx.sessionData.create(header, options)
+        const handle = await ctx.agents.createFromData(data)
+        try {
+          await handle.dispose()
+        } catch (error) {
+          ctx.logger.warn('dsh-session-import: disposing imported session handle failed', error)
+        }
+      } catch (error) {
+        const info = errorInfo(error)
+        failures.push({
+          path: item.sourcePath,
+          title: item.title,
+          code: info.code === 'INTERNAL' ? 'IMPORT_FAILED' : info.code,
+          detail: info.detail || info.message,
+        })
+        continue
+      }
+      try {
+        await workspace.attachSession(id)
+      } catch (error) {
+        failures.push({
+          path: item.sourcePath,
+          title: item.title,
+          code: 'ATTACH_FAILED',
+          detail: `session ${id} was stored but could not be attached: ${describeError(error)}`,
+          sessionId: id,
+        })
+        continue
+      }
+      imported.push({
+        sessionId: id,
+        sourcePath: item.sourcePath,
+        title: item.title,
+      })
+    }
+
+    return {
+      workspace: {
+        workspaceId: workspace.id,
+        title: workspace.title,
+        mainDirectory: targetDir,
+        createdByImport: target.createdByImport,
+      },
+      sessions: imported,
+      failures,
+      importedCount: imported.length,
+      failedCount: failures.length,
+      source: {
+        kind: 'archive',
+        path: root,
+      },
+      attachments: restored.summary,
+      warnings: restored.warnings,
+    }
+  } finally {
+    await archive.close()
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Folder browsing
 // ---------------------------------------------------------------------------
 
@@ -569,25 +1398,45 @@ async function browseFolder(inputPath) {
   }
 
   const dirs = []
+  const files = []
   for (const entry of entries) {
+    const fullPath = join(target, entry.name)
     let isDirectory = entry.isDirectory()
-    if (!isDirectory && entry.isSymbolicLink()) {
+    let isZipFile = /\.zip$/i.test(entry.name) && entry.isFile()
+    if (!isDirectory && !isZipFile && entry.isSymbolicLink()) {
       try {
-        isDirectory = (await stat(join(target, entry.name))).isDirectory()
+        const entryStat = await stat(fullPath)
+        isDirectory = entryStat.isDirectory()
+        isZipFile = /\.zip$/i.test(entry.name) && entryStat.isFile()
       } catch {
         isDirectory = false
+        isZipFile = false
       }
     }
-    if (isDirectory) dirs.push({ name: entry.name, path: join(target, entry.name) })
+    if (isDirectory) {
+      dirs.push({ name: entry.name, path: fullPath })
+    } else if (isZipFile) {
+      try {
+        const fileStat = await stat(fullPath)
+        if (fileStat.isFile()) files.push({ name: entry.name, path: fullPath, sizeBytes: fileStat.size })
+      } catch {
+        // A file that vanished or cannot be read is omitted from the listing.
+      }
+    }
   }
   dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
+  files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
   const dirsTruncated = dirs.length > MAX_BROWSE_DIRS
   const visibleDirs = dirsTruncated ? dirs.slice(0, MAX_BROWSE_DIRS) : dirs
+  const filesTruncated = files.length > MAX_BROWSE_FILES
+  const visibleFiles = filesTruncated ? files.slice(0, MAX_BROWSE_FILES) : files
 
   const parentDir = dirname(target)
+  const downloadsDir = join(home, 'Downloads')
   const shortcuts = [
     { id: 'home', path: home, exists: await pathIsDirectory(home) },
     { id: 'sessions', path: sessionsDir, exists: await pathIsDirectory(sessionsDir) },
+    { id: 'downloads', path: downloadsDir, exists: await pathIsDirectory(downloadsDir) },
   ]
 
   return {
@@ -595,6 +1444,8 @@ async function browseFolder(inputPath) {
     parent: parentDir === target ? null : parentDir,
     dirs: visibleDirs,
     dirsTruncated,
+    files: visibleFiles,
+    filesTruncated,
     shortcuts,
     home,
   }
@@ -908,9 +1759,14 @@ export function apply(ctx) {
       if (typeof body.path !== 'string' || body.path.trim() === '') throw new ApiError('INVALID_PATH', 'path is required')
       return scanSessions(body.path)
     }],
+    ['/scan-zip', async (body) => {
+      if (typeof body.path !== 'string' || body.path.trim() === '') throw new ApiError('INVALID_PATH', 'path is required')
+      return scanArchive(body.path)
+    }],
     ['/workspaces', async () => ({ items: listWorkspaces(ctx) })],
     ['/mkdir', async (body) => makeDirectory(body.parent, body.name)],
     ['/import', body => importSessions(ctx, body)],
+    ['/import-zip', body => importArchive(ctx, body)],
   ]
 
   for (const [suffix, handler] of routes) {

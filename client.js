@@ -3,10 +3,10 @@
  *
  * Registers three slots (settings Data row, sidebar footer action, shell
  * overlay) that share one four-step import dialog:
- *   1. pick a local folder
+ *   1. pick a local folder or an exported session-log ZIP
  *   2. choose scanned DSH session logs
  *   3. pick an existing workspace or create a new one
- *   4. review the result
+ *   4. review the result (including attachment restore notes for ZIP imports)
  *
  * Only the browser module table's React is required; every visible string is
  * routed through the Client locale service. Styles render as component-local
@@ -23,7 +23,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'settings.title': '导入 DSH 会话',
-      'settings.description': '从本地文件夹扫描 DSH 会话日志，并导入到已有或新建的工作区。',
+      'settings.description': '从本地文件夹或 DSH 导出的 Session 日志 ZIP 扫描会话日志，并导入到已有或新建的工作区。',
       'settings.action': '导入',
       'sidebar.label': '导入会话',
       'sidebar.aria': '导入 DSH 会话',
@@ -31,6 +31,10 @@ window.__ModuleLoader__.load({
       'dialog.close': '关闭',
       'dialog.cancel': '取消',
       'step.folder': '第 1 步，共 4 步：选择文件夹',
+      'step.archive': '第 1 步，共 4 步：选择 Session 日志 ZIP',
+      'source.label': '导入来源',
+      'source.folder': '文件夹扫描',
+      'source.archive': 'Session 日志 ZIP',
       'step.sessions': '第 2 步，共 4 步：选择会话',
       'step.workspace': '第 3 步，共 4 步：选择工作区',
       'step.result': '第 4 步，共 4 步：导入结果',
@@ -41,13 +45,21 @@ window.__ModuleLoader__.load({
       'folder.up': '上一级文件夹',
       'folder.pathLabel': '文件夹路径',
       'folder.pathPlaceholder': '输入文件夹路径',
+      'folder.archivePathPlaceholder': '输入文件夹或 ZIP 文件路径',
       'folder.go': '前往',
       'folder.shortcuts': '快捷位置',
       'folder.shortcutHome': '主目录',
       'folder.shortcutSessions': 'DSH 会话目录',
+      'folder.shortcutDownloads': '下载文件夹',
       'folder.current': '当前文件夹',
       'folder.loading': '正在读取文件夹…',
       'folder.empty': '此文件夹中没有子文件夹，可直接扫描此文件夹。',
+      'folder.archiveEmpty': '此文件夹中没有子文件夹或 ZIP 文件。',
+      'folder.zipEmpty': '此文件夹中没有 ZIP 文件。',
+      'folder.zipFiles': 'ZIP 文件',
+      'folder.zipTruncated': 'ZIP 文件过多，仅显示前 500 个；可直接输入 ZIP 路径读取。',
+      'folder.readZip': '读取 Session 日志',
+      'folder.readingZip': '正在读取 ZIP…',
       'folder.truncated': '子文件夹过多，仅显示前 2000 个；可直接输入路径前往。',
       'folder.scan': '扫描此文件夹',
       'folder.scanning': '正在扫描…',
@@ -60,8 +72,13 @@ window.__ModuleLoader__.load({
       'sessions.issuesTitle': '跳过的文件或提示（{count}）',
       'sessions.truncatedNote': '扫描范围达到上限，结果可能不完整。请缩小文件夹范围或分批导入。',
       'sessions.rescan': '重新扫描',
+      'sessions.archiveMeta': 'ZIP 文件：{size}，共 {entries} 个条目',
+      'sessions.subagentNote': '子代理日志会作为独立会话导入，不会恢复与原会话的父子关系。',
       'session.untitled': '未命名会话',
       'session.seeded': '含继承前缀',
+      'session.subagent': '子代理',
+      'session.attachments': '附件：{images} 张图片，{files} 个文件',
+      'session.attachmentsMissing': '缺失 {count} 个附件',
       'session.meta': '用户 {user} · 助手 {assistant} · {size}',
       'session.updated': '更新于 {time}',
       'session.created': '创建于 {time}',
@@ -101,6 +118,10 @@ window.__ModuleLoader__.load({
       'result.refreshNote': '会话列表已刷新，可在对应工作区中打开这些会话。',
       'result.importMore': '继续导入',
       'result.done': '完成',
+      'result.attachmentsSummary': '附件：已恢复图片 {images} 个、文件 {files} 个；缺失 {missing} 个，失败 {failed} 个',
+      'result.attachmentsUnavailable': '当前环境未提供附件服务，{count} 个附件引用未恢复。',
+      'result.warningsTitle': '附件提示（{count}）',
+      'result.warningsTruncated': '另有 {count} 条附件提示未显示。',
       'error.fallback': '操作失败',
       'error.INVALID_PATH': '路径无效。',
       'error.NOT_FOUND': '找不到指定的路径。',
@@ -129,11 +150,22 @@ window.__ModuleLoader__.load({
       'error.SCAN_TRUNCATED_SESSIONS': '找到的会话数量达到上限，仅列出前 500 个。',
       'error.NETWORK': '无法连接到 DSH 服务。',
       'error.BAD_RESPONSE': '服务返回了无法解析的响应。',
+      'error.INVALID_ARCHIVE': 'ZIP 文件无效或已损坏。',
+      'error.UNSUPPORTED_ARCHIVE': '不支持此 ZIP 文件的格式（例如加密或多卷归档）。',
+      'error.ARCHIVE_TOO_LARGE': 'ZIP 文件或其中的条目过大。',
+      'error.ARCHIVE_TOO_MANY_ENTRIES': 'ZIP 文件包含的条目过多。',
+      'error.ARCHIVE_ENTRY_CORRUPT': 'ZIP 条目已损坏或校验失败。',
+      'error.ARCHIVE_UNSAFE_ENTRY': '已跳过不安全的 ZIP 条目路径。',
+      'error.ATTACHMENTS_UNAVAILABLE': '当前环境未提供附件服务，未恢复附件。',
+      'error.ATTACHMENT_MISSING': 'ZIP 中缺少该附件。',
+      'error.ATTACHMENT_RESTORE_FAILED': '恢复附件失败。',
+      'error.ATTACHMENT_ID_MISMATCH': '附件存储后的标识与日志引用不一致。',
+      'error.ATTACHMENT_CORRUPT': '附件引用或数据无效。',
     };
 
     const en = {
       'settings.title': 'Import sessions',
-      'settings.description': 'Scan DSH session logs from a local folder and import them into an existing or new workspace.',
+      'settings.description': 'Scan DSH session logs from a local folder or an exported Session log ZIP and import them into an existing or new workspace.',
       'settings.action': 'Import',
       'sidebar.label': 'Import sessions',
       'sidebar.aria': 'Import DSH sessions',
@@ -141,6 +173,10 @@ window.__ModuleLoader__.load({
       'dialog.close': 'Close',
       'dialog.cancel': 'Cancel',
       'step.folder': 'Step 1 of 4: Choose a folder',
+      'step.archive': 'Step 1 of 4: Choose a session log ZIP',
+      'source.label': 'Import source',
+      'source.folder': 'Folder scan',
+      'source.archive': 'Session log ZIP',
       'step.sessions': 'Step 2 of 4: Choose sessions',
       'step.workspace': 'Step 3 of 4: Choose a workspace',
       'step.result': 'Step 4 of 4: Import result',
@@ -151,13 +187,21 @@ window.__ModuleLoader__.load({
       'folder.up': 'Parent folder',
       'folder.pathLabel': 'Folder path',
       'folder.pathPlaceholder': 'Enter a folder path',
+      'folder.archivePathPlaceholder': 'Enter a folder or ZIP file path',
       'folder.go': 'Go',
       'folder.shortcuts': 'Shortcuts',
       'folder.shortcutHome': 'Home',
       'folder.shortcutSessions': 'DSH sessions',
+      'folder.shortcutDownloads': 'Downloads',
       'folder.current': 'Current folder',
       'folder.loading': 'Reading folder…',
       'folder.empty': 'This folder has no subfolders. You can scan this folder directly.',
+      'folder.archiveEmpty': 'This folder has no subfolders or ZIP files.',
+      'folder.zipEmpty': 'This folder has no ZIP files.',
+      'folder.zipFiles': 'ZIP files',
+      'folder.zipTruncated': 'Too many ZIP files; showing the first 500. Enter a ZIP path directly to open one.',
+      'folder.readZip': 'Read session log',
+      'folder.readingZip': 'Reading ZIP…',
       'folder.truncated': 'Too many subfolders; showing the first 2000. Type a path to go elsewhere.',
       'folder.scan': 'Scan this folder',
       'folder.scanning': 'Scanning…',
@@ -170,8 +214,13 @@ window.__ModuleLoader__.load({
       'sessions.issuesTitle': 'Skipped files and notes ({count})',
       'sessions.truncatedNote': 'The scan reached its limit and may be incomplete. Narrow the folder or import in batches.',
       'sessions.rescan': 'Rescan',
+      'sessions.archiveMeta': 'ZIP file: {size}, {entries} entries',
+      'sessions.subagentNote': 'Subagent logs are imported as independent sessions; parent/child links are not restored.',
       'session.untitled': 'Untitled session',
       'session.seeded': 'Inherited prefix',
+      'session.subagent': 'Subagent',
+      'session.attachments': 'Attachments: {images} images, {files} files',
+      'session.attachmentsMissing': '{count} attachments missing',
       'session.meta': '{user} user · {assistant} assistant · {size}',
       'session.updated': 'Updated {time}',
       'session.created': 'Created {time}',
@@ -211,6 +260,10 @@ window.__ModuleLoader__.load({
       'result.refreshNote': 'The session list was refreshed; open these sessions from the workspace.',
       'result.importMore': 'Import more',
       'result.done': 'Done',
+      'result.attachmentsSummary': 'Attachments: {images} images and {files} files restored; {missing} missing, {failed} failed',
+      'result.attachmentsUnavailable': 'The attachment service is unavailable in this environment; {count} attachment references were not restored.',
+      'result.warningsTitle': 'Attachment notes ({count})',
+      'result.warningsTruncated': '{count} more attachment notes were not shown.',
       'error.fallback': 'Operation failed',
       'error.INVALID_PATH': 'The path is invalid.',
       'error.NOT_FOUND': 'The path was not found.',
@@ -239,6 +292,17 @@ window.__ModuleLoader__.load({
       'error.SCAN_TRUNCATED_SESSIONS': 'The session limit was reached; only the first 500 are listed.',
       'error.NETWORK': 'Could not reach the DSH service.',
       'error.BAD_RESPONSE': 'The service returned an unreadable response.',
+      'error.INVALID_ARCHIVE': 'The ZIP file is invalid or corrupted.',
+      'error.UNSUPPORTED_ARCHIVE': 'This ZIP format is not supported (for example encrypted or multi-disk archives).',
+      'error.ARCHIVE_TOO_LARGE': 'The ZIP file or one of its entries is too large.',
+      'error.ARCHIVE_TOO_MANY_ENTRIES': 'The ZIP file contains too many entries.',
+      'error.ARCHIVE_ENTRY_CORRUPT': 'A ZIP entry is corrupted or failed verification.',
+      'error.ARCHIVE_UNSAFE_ENTRY': 'Unsafe ZIP entry paths were skipped.',
+      'error.ATTACHMENTS_UNAVAILABLE': 'The attachment service is unavailable in this environment; attachments were not restored.',
+      'error.ATTACHMENT_MISSING': 'This attachment is missing from the ZIP file.',
+      'error.ATTACHMENT_RESTORE_FAILED': 'Restoring the attachment failed.',
+      'error.ATTACHMENT_ID_MISMATCH': 'The stored attachment identity does not match the log reference.',
+      'error.ATTACHMENT_CORRUPT': 'The attachment reference or data is invalid.',
     };
 
     const CSS = `
@@ -273,12 +337,16 @@ window.__ModuleLoader__.load({
 .dsi-btn-ghost{background:transparent;color:var(--dsw-alias-label-primary,#1f2328)}
 .dsi-icon-btn{width:36px;padding:0}
 @media (hover:hover){
-.dsi-row-action:hover,.dsi-side-button:hover,.dsi-close:hover,.dsi-btn-ghost:hover,.dsi-btn-outline:hover,.dsi-chip:hover,.dsi-dir:hover,.dsi-radio:hover,.dsi-mkdir-summary:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.06))}
+.dsi-row-action:hover,.dsi-side-button:hover,.dsi-close:hover,.dsi-btn-ghost:hover,.dsi-btn-outline:hover,.dsi-chip:hover,.dsi-dir:hover,.dsi-tab:hover,.dsi-radio:hover,.dsi-mkdir-summary:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.06))}
 .dsi-btn-primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover,var(--dsw-alias-brand-primary,#3f58e0))}
 .dsi-close:disabled:hover{background:transparent}
 }
-.dsi-row-action:focus-visible,.dsi-side-button:focus-visible,.dsi-close:focus-visible,.dsi-btn:focus-visible,.dsi-chip:focus-visible,.dsi-dir:focus-visible,.dsi-mkdir-summary:focus-visible,.dsi-input:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe));outline-offset:2px}
+.dsi-row-action:focus-visible,.dsi-side-button:focus-visible,.dsi-close:focus-visible,.dsi-btn:focus-visible,.dsi-chip:focus-visible,.dsi-dir:focus-visible,.dsi-tab:focus-visible,.dsi-mkdir-summary:focus-visible,.dsi-input:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe));outline-offset:2px}
 .dsi-stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+.dsi-tabs{display:inline-flex;align-self:flex-start;gap:2px;padding:2px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-module-platform,#eef0f3)}
+.dsi-tab{height:30px;padding:0 12px;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:13px;line-height:18px;white-space:nowrap;cursor:pointer}
+.dsi-tab.is-active{background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2328);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.dsi-tab:disabled{opacity:.5;cursor:default}
 .dsi-pathbar{display:flex;gap:8px;align-items:center}
 .dsi-input{flex:1 1 auto;min-width:0;width:100%;height:36px;padding:0 12px;border:1px solid var(--dsw-alias-border-l3,rgba(0,0,0,.16));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#1f2328);font:inherit;font-size:14px}
 .dsi-input::placeholder{color:var(--dsw-alias-label-tertiary,#8a919c)}
@@ -294,6 +362,8 @@ window.__ModuleLoader__.load({
 .dsi-dir{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-primary,#1f2328);font:inherit;font-size:14px;text-align:left;cursor:pointer}
 .dsi-dir svg{flex:none;color:var(--dsw-alias-label-tertiary,#8a919c)}
 .dsi-dir-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsi-dir-size{margin-left:auto;flex:none;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#8a919c);font-variant-numeric:tabular-nums}
+.dsi-list-label{padding:6px 10px 2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#8a919c)}
 .dsi-empty{padding:24px 16px;text-align:center;color:var(--dsw-alias-label-tertiary,#8a919c);font-size:13px;line-height:20px}
 .dsi-note{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8a919c)}
 .dsi-scan-summary{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
@@ -524,6 +594,19 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function ArchiveIcon(props) {
+      const size = props && props.size ? props.size : 16;
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, focusable: false,
+      },
+        h('path', { d: 'M6 3.5h8l4 4v13H6z' }),
+        h('path', { d: 'M14 3.5v4h4' }),
+        h('path', { d: 'M10 9h2M10 12h2M10 15h2' })
+      );
+    }
+
     function UpIcon(props) {
       const size = props && props.size ? props.size : 16;
       return h('svg', {
@@ -681,6 +764,7 @@ window.__ModuleLoader__.load({
       const busyRef = useRef(false);
 
       const [step, setStep] = useState('folder');
+      const [sourceMode, setSourceMode] = useState('folder');
       const [busy, setBusy] = useState(false);
       busyRef.current = busy;
 
@@ -810,13 +894,51 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const runZipScan = async (zipPath) => {
+        const target = typeof zipPath === 'string' ? zipPath.trim() : '';
+        if (!target) return;
+        setScanning(true);
+        setScanError(null);
+        setPathInput(target);
+        try {
+          const data = await api('scan-zip', { path: target });
+          setScan(data);
+          setSelected(new Set(data.sessions.map((session) => session.filePath)));
+          setStep('sessions');
+        } catch (error) {
+          setScanError(error);
+        } finally {
+          setScanning(false);
+        }
+      };
+
       const goToTyped = () => {
         const value = pathInput.trim();
         if (!value) {
           setPathInput(browse ? browse.path : '');
           return;
         }
+        if (sourceMode === 'archive' && /\.zip$/i.test(value)) {
+          void runZipScan(value);
+          return;
+        }
         void loadBrowse(value);
+      };
+
+      const switchSource = (mode) => {
+        if (mode === sourceMode) return;
+        setSourceMode(mode);
+        setScanError(null);
+        setBrowseError(null);
+        if (browse) setPathInput(browse.path);
+      };
+
+      const defaultWorkspaceDirectory = () => {
+        if (scan && scan.kind === 'archive') {
+          return (scan.archive && scan.archive.directory) || (browse ? browse.path : '');
+        }
+        if (scan && scan.path) return scan.path;
+        return browse ? browse.path : '';
       };
 
       const runScan = async () => {
@@ -840,7 +962,7 @@ window.__ModuleLoader__.load({
         setFormError(null);
         setWsError(null);
         setMkdirMessage(null);
-        const scannedPath = scan ? scan.path : (browse ? browse.path : '');
+        const scannedPath = defaultWorkspaceDirectory();
         setNewPath((previous) => (previous.trim() ? previous : scannedPath));
         setMkdirParent((previous) => (previous.trim() ? previous : scannedPath));
         setStep('workspace');
@@ -915,9 +1037,11 @@ window.__ModuleLoader__.load({
             body.path = newPath.trim();
             if (newTitle.trim()) body.title = newTitle.trim();
           }
+          const isArchive = Boolean(scan && scan.kind === 'archive');
+          if (isArchive) body.zipPath = scan.path;
           let data;
           try {
-            data = await api('import', body);
+            data = await api(isArchive ? 'import-zip' : 'import', body);
           } catch (error) {
             if (error && Array.isArray(error.failures) && error.failures.length > 0) {
               setResult({
@@ -928,6 +1052,8 @@ window.__ModuleLoader__.load({
                 failures: error.failures,
                 importedCount: 0,
                 failedCount: error.failures.length,
+                attachments: null,
+                warnings: [],
               });
               setStep('result');
               refreshSessions();
@@ -943,6 +1069,8 @@ window.__ModuleLoader__.load({
             failures: Array.isArray(data.failures) ? data.failures : [],
             importedCount: data.importedCount || 0,
             failedCount: data.failedCount || 0,
+            attachments: data.attachments || null,
+            warnings: Array.isArray(data.warnings) ? data.warnings : [],
           });
           setStep('result');
           refreshSessions();
@@ -974,7 +1102,8 @@ window.__ModuleLoader__.load({
         if (target) void loadBrowse(target);
       };
 
-      const stepSubtitle = step === 'folder' ? t('step.folder')
+      const stepSubtitle = step === 'folder'
+        ? (sourceMode === 'archive' ? t('step.archive') : t('step.folder'))
         : step === 'sessions' ? t('step.sessions')
           : step === 'workspace' ? t('step.workspace')
             : t('step.result');
@@ -983,8 +1112,80 @@ window.__ModuleLoader__.load({
         if (event.target === event.currentTarget) requestClose();
       };
 
-      // ---- Step 1: folder ----
+      // ---- Step 1: folder or session-log ZIP ----
+      const archiveMode = sourceMode === 'archive';
+      const browsedDirs = browse && Array.isArray(browse.dirs) ? browse.dirs : [];
+      const browseFiles = browse && Array.isArray(browse.files) ? browse.files : [];
+      const zipPathTyped = /\.zip$/i.test(pathInput.trim());
+
+      const renderDirList = (dirs) => h('ul', { className: 'dsi-dir-list' },
+        dirs.map((dir) => h('li', { key: dir.path },
+          h('button', {
+            type: 'button',
+            className: 'dsi-dir',
+            onClick: () => { void loadBrowse(dir.path); },
+            disabled: scanning,
+          },
+            h(FolderIcon, { size: 16 }),
+            h('span', { className: 'dsi-dir-name' }, dir.name)
+          )
+        ))
+      );
+
+      const renderZipList = (files) => h('ul', { className: 'dsi-dir-list' },
+        files.map((file) => h('li', { key: file.path },
+          h('button', {
+            type: 'button',
+            className: 'dsi-dir',
+            onClick: () => { void runZipScan(file.path); },
+            disabled: scanning,
+          },
+            h(ArchiveIcon, { size: 16 }),
+            h('span', { className: 'dsi-dir-name' }, file.name),
+            h('span', { className: 'dsi-dir-size' }, formatBytes(file.sizeBytes))
+          )
+        ))
+      );
+
+      const folderListing = browseLoading
+        ? h(LoadingRow, { t })
+        : browse
+          ? (archiveMode
+            ? (browsedDirs.length === 0 && browseFiles.length === 0
+              ? h('div', { className: 'dsi-empty' }, t('folder.archiveEmpty'))
+              : h(React.Fragment, null,
+                browsedDirs.length > 0 ? renderDirList(browsedDirs) : null,
+                browseFiles.length > 0
+                  ? h(React.Fragment, null,
+                    h('div', { className: 'dsi-list-label' }, t('folder.zipFiles')),
+                    renderZipList(browseFiles)
+                  )
+                  : h('p', { className: 'dsi-note' }, t('folder.zipEmpty'))
+              ))
+            : (browsedDirs.length === 0
+              ? h('div', { className: 'dsi-empty' }, t('folder.empty'))
+              : renderDirList(browsedDirs)))
+          : null;
+
       const folderBody = h('div', { className: 'dsi-stack' },
+        h('div', { className: 'dsi-tabs', role: 'tablist', 'aria-label': t('source.label') },
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': sourceMode === 'folder' ? 'true' : 'false',
+            className: sourceMode === 'folder' ? 'dsi-tab is-active' : 'dsi-tab',
+            onClick: () => { switchSource('folder'); },
+            disabled: browseLoading || scanning,
+          }, t('source.folder')),
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': sourceMode === 'archive' ? 'true' : 'false',
+            className: sourceMode === 'archive' ? 'dsi-tab is-active' : 'dsi-tab',
+            onClick: () => { switchSource('archive'); },
+            disabled: browseLoading || scanning,
+          }, t('source.archive'))
+        ),
         h(ErrorAlert, { t, error: browseError }),
         h(ErrorAlert, { t, error: scanError }),
         h('div', { className: 'dsi-pathbar' },
@@ -1007,7 +1208,7 @@ window.__ModuleLoader__.load({
                 goToTyped();
               }
             },
-            placeholder: t('folder.pathPlaceholder'),
+            placeholder: archiveMode ? t('folder.archivePathPlaceholder') : t('folder.pathPlaceholder'),
             'aria-label': t('folder.pathLabel'),
             spellCheck: false,
             autoComplete: 'off',
@@ -1018,7 +1219,7 @@ window.__ModuleLoader__.load({
             className: 'dsi-btn dsi-btn-outline',
             onClick: goToTyped,
             disabled: browseLoading || scanning,
-          }, t('folder.go'))
+          }, archiveMode && zipPathTyped ? t('folder.readZip') : t('folder.go'))
         ),
         browse && browse.shortcuts && browse.shortcuts.some((shortcut) => shortcut.exists)
           ? h('div', { className: 'dsi-shortcuts', role: 'group', 'aria-label': t('folder.shortcuts') },
@@ -1030,7 +1231,10 @@ window.__ModuleLoader__.load({
               disabled: browseLoading || scanning,
             },
               h(FolderIcon, { size: 14 }),
-              h('span', null, shortcut.id === 'home' ? t('folder.shortcutHome') : t('folder.shortcutSessions'))
+              h('span', null, shortcut.id === 'home' ? t('folder.shortcutHome')
+                : shortcut.id === 'sessions' ? t('folder.shortcutSessions')
+                  : shortcut.id === 'downloads' ? t('folder.shortcutDownloads')
+                    : shortcut.id)
             ))
           )
           : null,
@@ -1039,46 +1243,47 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsi-folder-current-label' }, t('folder.current')),
             h('code', { className: 'dsi-folder-path' }, browse ? browse.path : t('folder.loading'))
           ),
-          browseLoading
-            ? h(LoadingRow, { t })
-            : browse
-              ? (browse.dirs.length === 0
-                ? h('div', { className: 'dsi-empty' }, t('folder.empty'))
-                : h('ul', { className: 'dsi-dir-list' },
-                  browse.dirs.map((dir) => h('li', { key: dir.path },
-                    h('button', {
-                      type: 'button',
-                      className: 'dsi-dir',
-                      onClick: () => { void loadBrowse(dir.path); },
-                      disabled: scanning,
-                    },
-                      h(FolderIcon, { size: 16 }),
-                      h('span', { className: 'dsi-dir-name' }, dir.name)
-                    )
-                  ))
-                ))
-              : null
+          folderListing
         ),
-        browse && browse.dirsTruncated ? h('p', { className: 'dsi-note' }, t('folder.truncated')) : null
+        browse && browse.dirsTruncated ? h('p', { className: 'dsi-note' }, t('folder.truncated')) : null,
+        archiveMode && browse && browse.filesTruncated ? h('p', { className: 'dsi-note' }, t('folder.zipTruncated')) : null
       );
 
-      const folderFooter = h(React.Fragment, null,
-        h('button', {
-          type: 'button',
-          className: 'dsi-btn dsi-btn-ghost',
-          onClick: requestClose,
-          disabled: scanning,
-        }, t('dialog.cancel')),
-        h('button', {
-          type: 'button',
-          className: 'dsi-btn dsi-btn-primary',
-          onClick: () => { void runScan(); },
-          disabled: browseLoading || scanning || !browse,
-        }, scanning ? h(React.Fragment, null, h(Spinner, null), t('folder.scanning')) : t('folder.scan'))
-      );
+      const folderFooter = archiveMode
+        ? h(React.Fragment, null,
+          h('button', {
+            type: 'button',
+            className: 'dsi-btn dsi-btn-ghost',
+            onClick: requestClose,
+            disabled: scanning,
+          }, t('dialog.cancel')),
+          h('button', {
+            type: 'button',
+            className: 'dsi-btn dsi-btn-primary',
+            onClick: () => { void runZipScan(pathInput.trim()); },
+            disabled: browseLoading || scanning || !zipPathTyped,
+          }, scanning
+            ? h(React.Fragment, null, h(Spinner, null), t('folder.readingZip'))
+            : t('folder.readZip'))
+        )
+        : h(React.Fragment, null,
+          h('button', {
+            type: 'button',
+            className: 'dsi-btn dsi-btn-ghost',
+            onClick: requestClose,
+            disabled: scanning,
+          }, t('dialog.cancel')),
+          h('button', {
+            type: 'button',
+            className: 'dsi-btn dsi-btn-primary',
+            onClick: () => { void runScan(); },
+            disabled: browseLoading || scanning || !browse,
+          }, scanning ? h(React.Fragment, null, h(Spinner, null), t('folder.scanning')) : t('folder.scan'))
+        );
 
       // ---- Step 2: sessions ----
       const sessions = scan && Array.isArray(scan.sessions) ? scan.sessions : [];
+      const hasSubagents = sessions.some((session) => session.isSubagent);
       const allSelected = sessions.length > 0 && selected.size === sessions.length;
       const someSelected = selected.size > 0 && !allSelected;
 
@@ -1109,6 +1314,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsi-session-main' },
               h('div', { className: 'dsi-session-title-row' },
                 h('span', { className: 'dsi-session-title', title }, title),
+                session.isSubagent ? h('span', { className: 'dsi-badge dsi-badge-neutral' }, t('session.subagent')) : null,
                 session.isSeeded ? h('span', { className: 'dsi-badge dsi-badge-info' }, t('session.seeded')) : null
               ),
               h('div', { className: 'dsi-session-meta' },
@@ -1117,6 +1323,15 @@ window.__ModuleLoader__.load({
                   assistant: session.assistantMessages,
                   size: formatBytes(session.sizeBytes),
                 })),
+                session.attachments && (session.attachments.images > 0 || session.attachments.files > 0)
+                  ? h('span', null, t('session.attachments', {
+                    images: session.attachments.images,
+                    files: session.attachments.files,
+                  }))
+                  : null,
+                session.attachments && session.attachments.missing > 0
+                  ? h('span', { className: 'dsi-badge dsi-badge-warn' }, t('session.attachmentsMissing', { count: session.attachments.missing }))
+                  : null,
                 h('span', null, t('session.created', { time: formatTime(session.createdAt, locale) })),
                 h('span', null, t('session.updated', { time: formatTime(session.updatedAt, locale) }))
               ),
@@ -1132,10 +1347,17 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsi-scan-summary' },
             h('div', { style: { minWidth: 0 } },
               h('div', { className: 'dsi-summary-title' }, t('sessions.found', { count: sessions.length })),
-              h('code', { className: 'dsi-summary-path' }, scan.path)
+              h('code', { className: 'dsi-summary-path' }, scan.path),
+              scan.kind === 'archive' && scan.archive
+                ? h('div', { className: 'dsi-note' }, t('sessions.archiveMeta', {
+                  size: formatBytes(scan.archive.sizeBytes),
+                  entries: scan.archive.entryCount,
+                }))
+                : null
             ),
             scan.truncated ? h('span', { className: 'dsi-badge dsi-badge-warn' }, t('sessions.truncatedBadge')) : null
           ),
+          hasSubagents ? h('p', { className: 'dsi-note' }, t('sessions.subagentNote')) : null,
           sessions.length > 0 ? h('div', { className: 'dsi-select-all' },
             h('label', { className: 'dsi-check' },
               h('input', {
@@ -1181,9 +1403,14 @@ window.__ModuleLoader__.load({
         h('button', {
           type: 'button',
           className: 'dsi-btn dsi-btn-outline',
-          onClick: () => { void runScan(); },
+          onClick: () => {
+            if (scan && scan.kind === 'archive') void runZipScan(scan.path);
+            else void runScan();
+          },
           disabled: scanning,
-        }, scanning ? h(React.Fragment, null, h(Spinner, null), t('folder.scanning')) : t('sessions.rescan')),
+        }, scanning
+          ? h(React.Fragment, null, h(Spinner, null), scan && scan.kind === 'archive' ? t('folder.readingZip') : t('folder.scanning'))
+          : t('sessions.rescan')),
         h('button', {
           type: 'button',
           className: 'dsi-btn dsi-btn-primary',
@@ -1270,8 +1497,8 @@ window.__ModuleLoader__.load({
                     h('button', {
                       type: 'button',
                       className: 'dsi-btn dsi-btn-outline',
-                      onClick: () => { if (scan) setNewPath(scan.path); },
-                      disabled: busy || !scan,
+                      onClick: () => { setNewPath(defaultWorkspaceDirectory()); },
+                      disabled: busy || !defaultWorkspaceDirectory(),
                     }, t('workspace.useScanned'))
                   )
                 ),
@@ -1362,12 +1589,23 @@ window.__ModuleLoader__.load({
         if (!r) return null;
         const failures = Array.isArray(r.failures) ? r.failures : [];
         const imported = Array.isArray(r.sessions) ? r.sessions : [];
+        const warnings = Array.isArray(r.warnings) ? r.warnings : [];
+        const att = r.attachments && typeof r.attachments === 'object' ? r.attachments : null;
         const importedCount = r.importedCount || 0;
         const failedCount = r.failedCount || failures.length;
-        const tone = r.ok ? (failedCount === 0 ? 'success' : (importedCount > 0 ? 'warn' : 'error')) : 'error';
+        const attachmentIssue = Boolean(att && (att.missing > 0 || att.failed > 0 || att.unavailable));
+        const hasAttachmentWarnings = attachmentIssue || failures.length > 0;
+        const tone = r.ok
+          ? (failedCount === 0 && !hasAttachmentWarnings ? 'success' : (importedCount > 0 ? 'warn' : 'error'))
+          : 'error';
         const heading = r.ok
-          ? (failedCount === 0 ? t('result.success') : (importedCount > 0 ? t('result.partial') : t('result.failed')))
+          ? (failedCount === 0 && !hasAttachmentWarnings ? t('result.success') : (importedCount > 0 ? t('result.partial') : t('result.failed')))
           : t('result.failed');
+        const visibleWarnings = att && att.unavailable
+          ? warnings.filter((warning) => warning && warning.code !== 'ATTACHMENTS_UNAVAILABLE')
+          : warnings;
+        const truncatedWarnings = (att && att.warningsTruncated > 0 ? att.warningsTruncated : 0)
+          + (r.warningsTruncated > 0 ? r.warningsTruncated : 0);
         const HeroIcon = tone === 'success' ? SuccessIcon : (tone === 'warn' ? WarnIcon : ErrorIcon);
         return h('div', { className: 'dsi-stack' },
           h('div', { className: `dsi-result-hero dsi-tone-${tone}`, role: 'status' },
@@ -1386,6 +1624,16 @@ window.__ModuleLoader__.load({
             h('code', { className: 'dsi-ws-path' }, r.workspace.mainDirectory || '')
           ) : null,
           !r.ok && r.error ? h(ErrorAlert, { t, error: r.error }) : null,
+          att && att.total > 0 ? h('div', { className: 'dsi-result-section' },
+            att.unavailable
+              ? h('p', { className: 'dsi-note' }, t('result.attachmentsUnavailable', { count: att.total }))
+              : h('div', { className: 'dsi-section-title' }, t('result.attachmentsSummary', {
+                images: att.imagesRestored || 0,
+                files: att.filesRestored || 0,
+                missing: att.missing || 0,
+                failed: att.failed || 0,
+              }))
+          ) : null,
           imported.length > 0 ? h('div', { className: 'dsi-result-section' },
             h('div', { className: 'dsi-section-title' }, t('result.importedTitle', { count: imported.length })),
             h('ul', { className: 'dsi-imported-list' },
@@ -1407,6 +1655,28 @@ window.__ModuleLoader__.load({
                 failure.detail ? h('div', { className: 'dsi-failure-detail' }, failure.detail) : null
               ))
             )
+          ) : null,
+          visibleWarnings.length > 0 || truncatedWarnings > 0 ? h('div', { className: 'dsi-result-section' },
+            visibleWarnings.length > 0
+              ? h(React.Fragment, null,
+                h('div', { className: 'dsi-section-title' }, t('result.warningsTitle', { count: warnings.length })),
+                h('ul', { className: 'dsi-failure-list' },
+                  visibleWarnings.map((warning, index) => h('li', {
+                    key: `${warning && warning.code ? warning.code : 'WARN'}:${warning && warning.path ? warning.path : ''}:${index}`,
+                    className: 'dsi-failure-item',
+                  },
+                    h('div', { className: 'dsi-failure-head' },
+                      h('span', { className: 'dsi-badge dsi-badge-warn' }, errorLabel(t, warning && warning.code ? warning.code : 'INTERNAL'))
+                    ),
+                    warning && warning.path ? h('code', { className: 'dsi-failure-path' }, warning.path) : null,
+                    warning && warning.detail ? h('div', { className: 'dsi-failure-detail' }, warning.detail) : null
+                  ))
+                )
+              )
+              : null,
+            truncatedWarnings > 0
+              ? h('p', { className: 'dsi-note' }, t('result.warningsTruncated', { count: truncatedWarnings }))
+              : null
           ) : null,
           r.ok && importedCount > 0 ? h('p', { className: 'dsi-note' }, t('result.refreshNote')) : null
         );
