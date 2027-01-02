@@ -59,4 +59,52 @@ ZIP 读取完全使用 Node.js 内置模块，不会把归档解压到磁盘。�
 
 ## 安装
 
-在 DSH 的 **Plugins → Add plugin** 中选择本目录（`dsh-session-import`）或对应 ZIP 或 从github地址 安装，然后在 Plugins 中确认已启用。安装后可从上述任入口打开导入对话框。
+在 DSH 的 **Plugins → Add plugin** 中安装，然后在 Plugins 中确认已启用。该对话框是输入框，不是文件选择器，可填写以下三种地址之一：
+
+- **GitHub 仓库地址**（需要本机可运行 `git`）：
+  `https://github.com/TCGDCP/dsh-session-import`
+- **GitHub tarball 地址**（不需要 `git`）：
+  `https://github.com/TCGDCP/dsh-session-import/archive/refs/heads/main.tar.gz`
+- **本地目录路径**：从 GitHub 下载源码 ZIP 并解压后，填写解压目录的绝对路径（该目录中直接包含 `package.json`、`index.js`、`client.js`）。填写的是解压后的文件夹，不是 ZIP 文件本身。
+
+安装后可从上述任一入口打开导入对话框。
+
+### Windows 安装说明
+
+Windows 上通过 GitHub 仓库地址安装时，DSH 会调用 `git ls-remote` 解析仓库。如果系统未安装 Git，或 `git` 未加入 PATH，会出现类似错误：
+
+```text
+[ERR_PNPM_GIT_RESOLVE_FAILED] Failed to resolve git dependency "https://github.com/TCGDCP/dsh-session-import": git ls-remote failed: 'git' 不是内部或外部命令，也不是可运行的程序或批处理文件。
+```
+
+任选以下一种方式解决：
+
+1. **安装 Git for Windows（推荐）**
+
+   在 PowerShell 中执行：
+
+   ```powershell
+   winget install --id Git.Git -e --source winget
+   ```
+
+   也可以从 <https://git-scm.com/download/win> 下载安装。安装完成后**完全退出并重启 DSH**，让新进程继承包含 Git 的 PATH；在新终端运行 `git --version` 确认可用后，再在 **Plugins → Add plugin** 中重试 GitHub 仓库地址。
+
+2. **改用 tarball 地址（不安装 Git）**
+
+   在 **Plugins → Add plugin** 中填写：
+
+   ```text
+   https://github.com/TCGDCP/dsh-session-import/archive/refs/heads/main.tar.gz
+   ```
+
+   该方式通过 HTTPS 下载源码压缩包，不会调用 `git`。
+
+3. **使用本地目录**
+
+   从 GitHub 下载源码 ZIP 并解压，在 **Plugins → Add plugin** 中填写解压目录的绝对路径，例如：
+
+   ```text
+   C:\Users\<用户名>\Downloads\dsh-session-import-main
+   ```
+
+报错末尾出现的 `git config --global url."git@github.com:".insteadOf ...` 提示针对 SSH 传输，不适用于“系统找不到 `git`”的情况。
